@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          LibreGRAB
 // @namespace     http://tampermonkey.net/
-// @version       2026-12-17
+// @version       2026-12-17.1
 // @description   Export EPUB, MP3 and chapter archives with bounded parallelism.
 // @author        PsychedelicPalimpsest
 // @license       MIT
@@ -23,7 +23,7 @@
     function mainCode() {
         'use strict';
 
-        const EXPORT_VERSION = '2026-12-17';
+        const EXPORT_VERSION = '2026-12-17.1';
         const isAudio = location.hostname.split('.')[1] === 'listen';
         const ASSET_CONCURRENCY = 6;
         const DOWNLOAD_CONCURRENCY = 3;
@@ -995,8 +995,13 @@
                 duration = next;
             }
 
-            const markers = [];
-            let previous = null;
+            function isContinuation(previous, current) {
+                return previous && current.title === previous.title &&
+                    current.spine === previous.spine + 1 && current.offset <= continuationTolerance;
+            }
+
+            const bookTitle = typeof metadata.title === 'string' ? metadata.title.trim() : '';
+            const starts = [];
             for (let index = 0; index < metadata.chapters.length; index++) {
                 const entry = metadata.chapters[index];
                 const label = `Chapter entry ${index + 1}`;
@@ -1017,24 +1022,26 @@
                     throw new Error(`${label} (${title}) starts at or beyond the end of the book and has no audio to export.`);
                 }
                 const current = { title, spine, offset, start };
+                const previous = starts[starts.length - 1];
                 if (previous && (spine < previous.spine || start < previous.start)) {
                     throw new Error(`${label} (${title}) moves backward in time. Check the chapter order, spine, and offset.`);
                 }
-                if (previous && start === previous.start && title !== previous.title) {
-                    throw new Error(`${label} and the previous entry have different titles at ${start} seconds. Cannot determine the chapter boundary.`);
-                }
-                const continuation = previous && title === previous.title &&
-                    spine === previous.spine + 1 && offset <= continuationTolerance;
-                if (!continuation) {
-                    if (previous && start === previous.start) {
-                        throw new Error(`${label} (${title}) is duplicated at ${start} seconds. Cannot create a nonempty chapter.`);
+                if (previous && start === previous.start) {
+                    // Several TOC labels can share one cut. Prefer the last label
+                    // unless the book title or a continuation would hide a chapter.
+                    if (previous.title !== bookTitle &&
+                        (title === bookTitle || isContinuation(starts[starts.length - 2], current))) {
+                        current.title = previous.title;
                     }
-                    markers.push(current);
+                    starts[starts.length - 1] = current;
+                } else {
+                    starts.push(current);
                 }
-                // Track the preceding source marker, including a merged continuation.
-                previous = current;
             }
 
+            // Compare adjacent source positions even across multiple continuations.
+            const markers = starts.filter((marker, i) => !isContinuation(starts[i - 1], marker));
+            const mergedMarkers = metadata.chapters.length - starts.length;
             if (markers[0].start > 0) {
                 markers.unshift({ title: 'Opening', spine: 0, offset: 0, start: 0 });
             }
@@ -1065,7 +1072,7 @@
                     segments,
                 };
             });
-            return { duration, chapters, spineStarts };
+            return { duration, chapters, spineStarts, mergedMarkers };
         }
 
         // Chapter segments are contiguous and ordered by buildChapterPlan.
@@ -1205,6 +1212,9 @@
                 };
                 if (split) {
                     plan.chapters.forEach((chapter, index) => { chapter.filename = names[index]; });
+                    if (plan.mergedMarkers) {
+                        appendExportMessage(`Extra markers merged at identical start times: ${plan.mergedMarkers}. Original entries are in metadata/metadata.json.`);
+                    }
                     appendExportMessage(`${urls.length} source files, ${names.length} chapters. Cuts are aligned to MP3 frames.`);
                     extras.push({
                         name: 'metadata/split-plan.json',
